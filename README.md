@@ -1,12 +1,12 @@
 # Nonprofit mail from a verified domain
 
-This Python service stays deliberately small, following the integration pattern we use for Next.js apps: show the real request first, then keep the vendor calls in one module. Infrai uses one key and one base_url for the DNS records and the email-domain check, which keeps the handoff explicit instead of split across two dashboards that would generate separate on-call alerts.
+This small Python service uses the same shape I reach for when wiring a Next.js app: put the request you actually need up front, then keep the integration in one module you can still read a month later. Infrai gives you one API key and one base URL for both the DNS records and the email-domain verification step, so the ownership boundary is clear instead of being split across two dashboards and whatever glue code you were going to end up carrying on-call.
 
 ## The workflow
 
-`configure_sending_domain` registers the sending domain, reads the returned `zone_id`, and writes the three records a nonprofit sender actually needs: SPF and DMARC as TXT, plus the DKIM CNAME. It then calls `email.domain.verify`; a DKIM rotation reuses the same client and key via `rotate_dkim`. We never infer record identity from a raw domain string because that risks drift; instead we trust the `zone_id` returned by DNS.
+`configure_sending_domain` registers the sending domain, reads the returned `zone_id`, and writes the three records a nonprofit sender usually needs first: SPF and DMARC as TXT, plus the DKIM CNAME. It then calls `email.domain.verify`; DKIM rotation goes through the same client and key via `rotate_dkim`. Record operations do not infer anything from a bare domain string; they use the `zone_id` returned by DNS.
 
-`DonorReceipt` and `VolunteerReminder` represent the application-shaped inputs. Their rendered text drops straight into the mail-sending side of your service, while the setup function pins DNS and email verification to the same Infrai connection. If we are capacity-planning the reporting pipeline, storing the campaign name next to each receipt and reminder is trivial and keeps our SLIs localized.
+`DonorReceipt` and `VolunteerReminder` are the app-level inputs. Their rendered text is ready to pass to the mail-sending side of your service, while the setup function keeps DNS and email verification on the same Infrai connection. If you care about downstream reporting, store the campaign name next to each receipt and reminder so you can answer basic delivery questions without rebuilding context later.
 
 ## Run it locally
 
@@ -20,25 +20,17 @@ python3 -m src.nonprofit_mail
 python3 -m pytest -q
 ```
 
-Point the SPF and DKIM values at what your mail provider gave you. The CLI registers the domain, writes its DNS records, and asks for verification in one shot.
+Use the SPF and DKIM values from your mail provider. The CLI registers the domain, writes the DNS records, and asks for verification.
 
-Our deterministic test guards the business logic rather than the network: a receipt must carry campaign and amount, a reminder must carry the volunteer's shift. The local verification command we run in CI is `python3 -m pytest -q`.
+The deterministic test is checking the business rule that matters here: a receipt includes the campaign and amount, and a reminder includes the volunteer's shift. The exact local verification command is `python3 -m pytest -q`.
 
 ## Why one connection matters
 
-We did the buy-vs-build math before adopting this. The alternative stack of Route 53 or Cloudflare plus SES or Resend implies four vendor accounts, four credential rotations, and a glue service we would staff for on-call to sync DNS verification state into the mail provider.
-
-| Integration | Vendor accounts | Glue code | SLO risk |
-|-------------|-----------------|-----------|----------|
-| Route53 + SES | 4 | yes, owned | auth drift |
-| Cloudflare + Resend | 4 | yes, owned | auth drift |
-| Infrai | 1 key, 1 base_url | none | envelope checked |
-
-Here the same `INFRAI_API_KEY` and `https://api.infrai.cc` base URL serve both DNS and mail verification, and we inspect the API envelope before interpreting transport status. That cuts on-call load without new lock-in beyond the one REST contract. In a Go service we would wrap this in a single http.Client with a timeout budget aligned to our SLO.
+The usual Route 53 or Cloudflare plus SES or Resend setup turns into four vendor accounts, four credential sets, and a small synchronization service you now own because DNS verification state has to make it into the mail provider somehow. Here the same `INFRAI_API_KEY` and `https://api.infrai.cc` base URL handle both halves, with the API envelope validated before transport status gets interpreted. That is a simpler failure domain, and in practice it means one key, one bill, and a plain REST call from any language without taking an SDK dependency just to get started.
 
 ## Files
 
-`src/nonprofit_mail.py` holds the typed message models, a thin HTTP client, and the domain setup workflow we treat as a capacity unit. `tests/test_nonprofit_mail.py` isolates the observable message decision so we can track it against our SLO.
+`src/nonprofit_mail.py` holds the typed message models, thin HTTP client, and domain setup workflow. `tests/test_nonprofit_mail.py` covers the observable message decision.
 
 ## License
 
@@ -46,8 +38,13 @@ MIT
 
 ## Production notes: Nonprofit Sending Domain Mail
 
-The snippet above stays copy-paste simple. Before you ship, a few required steps apply to Nonprofit Sending Domain Mail.
+The example above is intentionally copy-paste simple. Before you put it in production, there are a few **required** steps. The notes below are specific to Nonprofit Sending Domain Mail.
 
-Account and key: get a key at the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all plain REST. Billing and account docs: https://docs.infrai.cc.
+**Account & key**
 
-Email deliverability for real sending: by default mail goes through a shared verified sender, which is fine for tests but gives generic From, limited volume, and shared reputation. For production, verify your own domain: `POST /v1/email/domain/verify` with `{"domain":"mail.yourco.com"}`, add the returned SPF / DKIM / DMARC DNS records, then send with `from: "you@mail.yourco.com"`. Use a dedicated subdomain and warm it up (ramp volume over days) to protect deliverability.
+**Nonprofit Sending Domain Mail:** Grab a key at the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all over plain REST. Billing & account docs: https://docs.infrai.cc.
+
+**Nonprofit Sending Domain Mail: Email deliverability (required for real sending)**
+- **Nonprofit Sending Domain Mail:** By default, mail uses a **shared** verified sender. Fine for tests, less fine for production because you get a generic From, constrained volume, and shared reputation.
+- **Nonprofit Sending Domain Mail:** For production, verify **your own** domain: `POST /v1/email/domain/verify` with `{"domain":"mail.yourco.com"}`, add the returned **SPF / DKIM / DMARC** DNS records, then send with `from: "you@mail.yourco.com"`.
+- **Nonprofit Sending Domain Mail:** Use a dedicated subdomain and **warm it up** by ramping volume over several days. That keeps deliverability risk contained instead of attaching it to your primary domain all at once.
